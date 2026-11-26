@@ -9,7 +9,7 @@ from astropy.time import Time
 from argparse import ArgumentParser
 from astropy.io import fits
 
-VERSION = "0.5"
+VERSION = "0.6"
 #changes from 0.1: lzf instead of gzip, support new wsclean which does not have WSCTIMES and WSCTIMEE
 #changes from 0.2 (layout and metadata, measured on the NIGHT cubes: see InspectCube.py; a draft 0.3 with frame-CENTRE times was replaced before use):
 #  - /image is no longer compressed or shuffled: noise-like float16 does not compress (ratio 1.00), so lzf+shuffle only cost CPU.  /model (almost all zeros,
@@ -27,6 +27,9 @@ VERSION = "0.5"
 #      HEADER_FRAME says which frame's header was copied; its own DATE-OBS is kept as HEADER_FRAME_DATE_OBS
 #    wsclean writes the centre (checked: the first frame of 1441747424 reads 21:23:28.0 = GPS 1441747426, the obsid is 1441747424, steps are 4 s); if your wsclean
 #    writes the START of each step, pass --date-obs-is start and the times are shifted to the centres.  (Drafts 0.3 and 0.4 existed only briefly; 0.4 used the START.)
+#  - the MODEL images are optional: if any of them is missing the script prints a warning and leaves /model out of the file (the file attribute MISSING_SUFFIXES says so), instead of
+#    stopping.  The image (the first suffix: it gives the header and the times) is still required, as are any other suffixes.  A gap in the model no longer shortens the image cube
+#    under --allow-missing either.
 #  - fixed: --verbose never took effect (logging.basicConfig was called twice); the header frame is start + n//2 (it was n//2, wrong or missing with --start > 0);
 #    the file is closed explicitly
 CACHE_SIZE = 1024 #MB
@@ -43,6 +46,7 @@ SUFFIXES = "image,model"
 N_TIMESTEPS = 25
 N_CHANNELS = 1
 DTYPE = np.float16
+OPTIONAL_SUFFIXES = ("model",)       # a missing set of these is a warning, not an error: the suffix is left out of the file (the first suffix, the image, is always required)
 COMPRESSED_SUFFIXES = ("model",)    # sparse: lzf+shuffle makes it 70x smaller.  Everything else (the image) is noise-like and is stored as it is.
 FILENAME = "{prefix}-t{time:04d}-{suffix}.fits"
 PB_FILE = "{prefix}-beam.fits"
@@ -61,7 +65,7 @@ parser.add_argument("--step", default=TIME_INTERVAL, type=float, help="time betw
 parser.add_argument("--outfile", default=None, type=str, help="outfile [default: [prefix].hdf5]")
 # parser.add_argument("--suffixes", default=SUFFIXES, type=str, help="comma-separated list of suffixes to store [default: %default]")
 # parser.add_argument("--stamp-size", default=STAMP_SIZE, type=int, help="hdf5 stamp size [default: %default]")
-parser.add_argument("--suffixes", default=SUFFIXES, type=str, help="comma-separated list of suffixes to store [default: %(default)s]")
+parser.add_argument("--suffixes", default=SUFFIXES, type=str, help="comma-separated list of suffixes to store; the first is required, a missing 'model' set only gives a warning [default: %(default)s]")
 parser.add_argument("--stamp-size", default=STAMP_SIZE, type=int, help="hdf5 chunk size in pixels (chunks are stamp x stamp x all time); 64 reads a 256 x 256 tile as 16 chunks [default: %(default)s]")
 
 parser.add_argument("--compress-image", action="store_true",  help="also compress the image-like datasets with lzf+shuffle (the 0.2 behaviour: no smaller, slower to read)")
@@ -87,8 +91,11 @@ else:
 
 args.suffixes = args.suffixes.split(',')
 
-# check that all image files are present
-for suffix in args.suffixes:
+# check that all the required files are present.  The first suffix (the image) gives the header and the times, so it is always required, as is any suffix that is not optional;
+# a model that is missing (any frame of it) only gives a warning and is left out of the file.
+required = args.suffixes[:1] + [x for x in args.suffixes[1:] if x not in OPTIONAL_SUFFIXES]
+optional = [x for x in args.suffixes[1:] if x in OPTIONAL_SUFFIXES]
+for suffix in required:
     for t in range(args.start, args.n+args.start):
         infile = FILENAME.format(prefix=prefix, time=t, suffix=suffix)
         if not os.path.exists(infile):
@@ -99,6 +106,17 @@ for suffix in args.suffixes:
                 break
             raise IOError("couldn't find file %s" % infile)
         logging.debug("%s found", infile)
+
+missing_suffixes = []
+for suffix in optional:
+    missing = [FILENAME.format(prefix=prefix, time=t, suffix=suffix) for t in range(args.start, args.n+args.start)
+               if not os.path.exists(FILENAME.format(prefix=prefix, time=t, suffix=suffix))]
+    if missing:
+        logging.warning("%d of %d '%s' images are missing (the first is %s): leaving /%s out of %s", len(missing), args.n, suffix, missing[0], suffix, args.outfile)
+        missing_suffixes.append(suffix)
+    else:
+        logging.debug("all %d '%s' images found", args.n, suffix)
+args.suffixes = [x for x in args.suffixes if x not in missing_suffixes]
 
 if args.check_filenames_only:
     sys.exit()
@@ -113,7 +131,9 @@ with contextlib.closing(h5py.h5f.create(args.outfile.encode("utf-8"), fapl=propf
 
 df.attrs['VERSION'] = VERSION
 df.attrs['USER'] = os.environ['USER']
-df.attrs['DATE_CREATED'] = datetime.datetime.utcnow().isoformat()
+df.attrs['DATE_CREATED'] = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None).isoformat()      # the same naive UTC string as before (utcnow() is deprecated)
+if missing_suffixes:
+    df.attrs['MISSING_SUFFIXES'] = ','.join(missing_suffixes)
 
 group = df['/']
 group.attrs['TIME_INTERVAL'] = args.step
